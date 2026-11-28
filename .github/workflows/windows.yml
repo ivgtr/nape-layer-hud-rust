@@ -1,0 +1,114 @@
+name: Windows portable build and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-portable-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add x86_64-pc-windows-msvc
+          rustc --version
+          cargo --version
+      - name: Validate version
+        id: version
+        shell: pwsh
+        run: |
+          $manifest = Get-Content Cargo.toml -Raw
+          $version = [regex]::Match($manifest, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+          if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') { throw "Invalid package version" }
+          $config = Get-Content tauri.conf.json -Raw | ConvertFrom-Json
+          if ($config.version -ne $version) { throw "Cargo/Tauri version mismatch" }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") { throw "Tag/version mismatch" }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Resolve dependencies
+        shell: pwsh
+        run: |
+          if (!(Test-Path Cargo.lock)) { cargo generate-lockfile; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } }
+      - name: Unit tests
+        run: cargo test --locked --target x86_64-pc-windows-msvc
+      - name: Build portable executable
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc
+      - name: Stage and test standalone executable
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $exe = "dist/nape-layer-hud-win-x64.exe"
+          Copy-Item target/x86_64-pc-windows-msvc/release/nape-layer-hud.exe $exe
+          $process = Start-Process -FilePath (Resolve-Path $exe).Path -ArgumentList '--self-test' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Portable self-test failed: $($process.ExitCode)" }
+          Copy-Item Cargo.lock dist/Cargo.lock
+          $hash = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  nape-layer-hud-win-x64.exe" | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: nape-layer-hud-win-x64
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ needs.build.outputs.version }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: nape-layer-hud-win-x64
+          path: dist
+      - name: Publish versioned prerelease if absent
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          (cd dist && sha256sum --check SHA256SUMS.txt)
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $tag already exists; leaving it unchanged."
+            exit 0
+          fi
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            tag_options=(--verify-tag)
+          else
+            # Never reuse a pre-existing tag pointing at a different commit.
+            if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+              echo "Tag already exists; publish from that tag instead." >&2
+              exit 1
+            fi
+            tag_options=(--target "$GITHUB_SHA")
+          fi
+          gh release create "$tag" \
+            dist/nape-layer-hud-win-x64.exe dist/SHA256SUMS.txt dist/Cargo.lock \
+            --repo "$GITHUB_REPOSITORY" "${tag_options[@]}" \
+            --title "Nape Layer HUD $tag (Windows x64)" --prerelease \
+            --notes "Portable executable: download nape-layer-hud-win-x64.exe and run it. Requires Windows 10/11 x64 with WebView2. Unsigned prototype; Bluetooth direct layer detection and actual hardware/GUI behavior are unverified. Built and self-tested in GitHub Actions from commit $GITHUB_SHA."
